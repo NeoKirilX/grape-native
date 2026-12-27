@@ -3,6 +3,8 @@ mod audio;
 mod codegen;
 mod codegen32;
 mod lexer;
+mod m3_gui;
+mod m3_platform;
 mod parser;
 mod pe;
 mod x64;
@@ -16,6 +18,7 @@ use std::time::Instant;
 use codegen::Codegen;
 use codegen32::Codegen32;
 use lexer::tokenize;
+use m3_gui::{GuiApp, TargetChip};
 use parser::Parser;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +39,153 @@ fn parse_arch(s: &str) -> Option<TargetArch> {
     }
 }
 
+fn compile_source(
+    src: &str,
+    arch: TargetArch,
+    gui: bool,
+) -> Result<(Vec<u8>, codegen::CompileStats, &'static str), String> {
+    let tokens = tokenize(src).map_err(|e| format!("lexer error: {}", e))?;
+    let mut parser = Parser::new(tokens);
+    let prog = parser
+        .parse_program()
+        .map_err(|e| format!("parser error: {}", e))?;
+    match arch {
+        TargetArch::X64 => Codegen::compile(&prog, gui)
+            .map(|(b, s)| (b, s, "PE32+ x86-64"))
+            .map_err(|e| format!("codegen error: {}", e)),
+        TargetArch::X86 => Codegen32::compile(&prog, gui)
+            .map(|(b, s)| (b, s, "PE32 x86-32"))
+            .map_err(|e| format!("codegen error: {}", e)),
+    }
+}
+
+fn launch_gui() {
+    let mut targets = Vec::new();
+    if host_is_64() {
+        targets.push(TargetChip {
+            id: "x64".to_string(),
+            label: "x86-64 (PE32+)".to_string(),
+            group: "primary",
+        });
+    }
+    targets.push(TargetChip {
+        id: "x86".to_string(),
+        label: "x86-32 (PE32)".to_string(),
+        group: "alt",
+    });
+
+    let app = GuiApp::new(
+        "grape-win",
+        "GrapeLang (.manda) -> Native Windows PE32+ / PE32 (.exe)",
+        if host_is_64() { "x64 | x86" } else { "x86" },
+        targets,
+        0,
+        "examples/hello.manda",
+        "hello.exe",
+        Some("GUI"),
+        cfg!(windows),
+    );
+
+    let res = m3_platform::run_gui(app, |app, act| {
+        if act == "input_changed" || act.starts_with("target_changed:") {
+            let p = PathBuf::from(&app.input_path);
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("app");
+            app.output_path = format!("{}-{}.exe", stem, app.current_target_id());
+            return;
+        }
+        if act == "check" {
+            let t0 = Instant::now();
+            match fs::read_to_string(&app.input_path) {
+                Ok(src) => match tokenize(&src).and_then(|t| Parser::new(t).parse_program()) {
+                    Ok(prog) => app.log_result(
+                        true,
+                        &format!("CHECK OK ({:.1}ms)", t0.elapsed().as_secs_f64() * 1000.0),
+                        vec![
+                            format!("Source valid: {}", app.input_path),
+                            format!("Functions: {}   Globals: {}", prog.functions.len(), prog.globals.len()),
+                        ],
+                    ),
+                    Err(e) => app.log_result(false, "CHECK ERROR", vec![e]),
+                },
+                Err(e) => app.log_result(false, "READ ERROR", vec![format!("{}", e)]),
+            }
+            return;
+        }
+        if act == "build" || act == "run" {
+            let t0 = Instant::now();
+            let arch = parse_arch(app.current_target_id()).unwrap_or(TargetArch::X86);
+            let src = match fs::read_to_string(&app.input_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    app.log_result(false, "READ ERROR", vec![format!("{}: {}", app.input_path, e)]);
+                    return;
+                }
+            };
+            match compile_source(&src, arch, app.opt_enabled) {
+                Ok((bytes, stats, label)) => {
+                    if let Err(e) = fs::write(&app.output_path, &bytes) {
+                        app.log_result(false, "WRITE ERROR", vec![format!("{}", e)]);
+                        return;
+                    }
+                    let mut lines = vec![
+                        format!("Built: {} ({} bytes, {}, zero-CRT)", app.output_path, bytes.len(), label),
+                        format!(
+                            ".text={}B  .rdata={}B  .data={}B  fns={}  globals={}",
+                            stats.text_bytes, stats.rdata_bytes, stats.data_bytes, stats.functions, stats.globals
+                        ),
+                    ];
+                    if act == "run" {
+                        match Command::new(&app.output_path).output() {
+                            Ok(o) => {
+                                lines.push(format!("Run exit code: {}", o.status.code().unwrap_or(-1)));
+                                let out_s = String::from_utf8_lossy(&o.stdout);
+                                for l in out_s.lines().take(6) {
+                                    lines.push(format!("> {}", l));
+                                }
+                            }
+                            Err(e) => lines.push(format!("Run failed: {}", e)),
+                        }
+                    }
+                    app.log_result(
+                        true,
+                        &format!("OK {}B ({:.1}ms)", bytes.len(), t0.elapsed().as_secs_f64() * 1000.0),
+                        lines,
+                    );
+                }
+                Err(e) => app.log_result(false, "BUILD ERROR", vec![e]),
+            }
+        }
+    });
+
+    if let Err(e) = res {
+        eprintln!("GUI error: {}", e);
+        std::process::exit(1);
+    }
+}
+
+fn print_usage() {
+    let edition = if host_is_64() {
+        "x64 host (targets: x64, x86)"
+    } else {
+        "x86 host (targets: x86)"
+    };
+    let arch_hint = if host_is_64() {
+        "[--arch x64|x86]"
+    } else {
+        "[--arch x86]"
+    };
+    eprintln!(
+        "grape-win 0.3.0 [{}] — GrapeLang (.manda) -> Native Windows PE (.exe) Compiler\n\
+         Launch with no arguments (or --gui-tool) for the Material 3 Expressive GUI.\n\n\
+         CLI Usage:\n  \
+           grape-win build <input.manda> [-o <out.exe>] {} [--gui] [--verbose]\n  \
+           grape-win run   <input.manda> {} [--gui] [--verbose]\n  \
+           grape-win check <input.manda>\n  \
+           grape-win --gui-tool",
+        edition, arch_hint, arch_hint
+    );
+}
+
 fn main() {
     let default_arch = if host_is_64() {
         TargetArch::X64
@@ -43,25 +193,16 @@ fn main() {
         TargetArch::X86
     };
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 1 || (args.len() == 2 && args[1] == "--gui-tool") {
+        launch_gui();
+        return;
+    }
+    if matches!(args[1].as_str(), "-h" | "--help" | "help") {
+        print_usage();
+        return;
+    }
     if args.len() < 3 {
-        let edition = if host_is_64() {
-            "x64 host (targets: x64, x86)"
-        } else {
-            "x86 host (targets: x86)"
-        };
-        let arch_hint = if host_is_64() {
-            "[--arch x64|x86]"
-        } else {
-            "[--arch x86]"
-        };
-        eprintln!(
-            "grape-win 0.2.0 [{}] — GrapeLang (.manda) -> Native Windows PE (.exe) Compiler\n\
-             Usage:\n  \
-               grape-win build <input.manda> [-o <out.exe>] {} [--gui] [--verbose]\n  \
-               grape-win run   <input.manda> {} [--gui] [--verbose]\n  \
-               grape-win check <input.manda>",
-            edition, arch_hint, arch_hint
-        );
+        print_usage();
         std::process::exit(1);
     }
 
@@ -125,23 +266,22 @@ fn main() {
     };
 
     let t0 = Instant::now();
-    let tokens = match tokenize(&src) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("lexer error: {}", e);
-            std::process::exit(1);
-        }
-    };
-    let mut parser = Parser::new(tokens);
-    let prog = match parser.parse_program() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("parser error: {}", e);
-            std::process::exit(1);
-        }
-    };
-
     if cmd == "check" {
+        let tokens = match tokenize(&src) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("lexer error: {}", e);
+                std::process::exit(1);
+            }
+        };
+        let mut parser = Parser::new(tokens);
+        let prog = match parser.parse_program() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("parser error: {}", e);
+                std::process::exit(1);
+            }
+        };
         println!(
             "OK: {} ({} fn, {} global, {:.2} ms)",
             input_path.display(),
@@ -152,21 +292,12 @@ fn main() {
         return;
     }
 
-    let (exe_bytes, stats, pe_label) = match arch {
-        TargetArch::X64 => match Codegen::compile(&prog, gui) {
-            Ok((b, s)) => (b, s, "PE32+ x86-64"),
-            Err(e) => {
-                eprintln!("codegen error: {}", e);
-                std::process::exit(1);
-            }
-        },
-        TargetArch::X86 => match Codegen32::compile(&prog, gui) {
-            Ok((b, s)) => (b, s, "PE32 x86-32"),
-            Err(e) => {
-                eprintln!("codegen error: {}", e);
-                std::process::exit(1);
-            }
-        },
+    let (exe_bytes, stats, pe_label) = match compile_source(&src, arch, gui) {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!("{}", e);
+            std::process::exit(1);
+        }
     };
 
     let final_out = match cmd {

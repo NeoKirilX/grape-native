@@ -1,0 +1,18 @@
+# ESP32-C3 Blink + UART heartbeat (GPIO 8 is onboard LED on most C3 SuperMini boards)
+
+fn main():
+    val led: i32 = 8
+    gpio_mode(led, 1)
+    println("GrapeLang ESP32-C3 boot OK")
+
+    var tick: i32 = 0
+    while true:
+        gpio_write(led, 1)
+        println(f"tick={tick} LED=ON")
+        delay_ms(500)
+
+        gpio_write(led, 0)
+        println(f"tick={tick} LED=OFF")
+        delay_ms(500)
+
+        tick = tick + 1

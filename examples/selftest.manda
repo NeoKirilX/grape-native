@@ -1,0 +1,40 @@
+# Self-test for GrapeLang RV32IM compiler on ESP32 (UART0 + math + recursion + globals)
+
+var g_counter: i32 = 10
+
+fn fib(n: i32) -> i32:
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+fn sum_range(n: i32) -> i32:
+    var s: i32 = 0
+    for i in 1..=n:
+        s = s + i
+    return s
+
+fn main():
+    println("Hello from GrapeLang on ESP32!")
+    val f10: i32 = fib(10)
+    assert(f10 == 55)
+    println(f"fib(10) = {f10}")
+
+    val s100: i32 = sum_range(100)
+    assert(s100 == 5050)
+    println(f"sum(1..=100) = {s100}")
+
+    g_counter = g_counter + 32
+    assert(g_counter == 42)
+    println(f"global = {g_counter}")
+
+    val m: i32 = max(-5, min(100, 77))
+    assert(m == 77)
+    assert(abs(-123) == 123)
+    assert(min(10, 20) == 10)
+    assert(max(10, 20) == 20)
+
+    gpio_mode(8, 1)
+    gpio_write(8, 1)
+    gpio_write(8, 0)
+    println("GPIO8 toggle OK")
+    println("ALL TESTS PASSED")

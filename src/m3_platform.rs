@@ -1,5 +1,5 @@
 //! Zero-dependency platform host for the Material 3 Expressive GUI.
-//! - Windows: native Win32 window + StretchDIBits + GetOpenFileNameW + Drag & Drop.
+//! - Windows: native Win32 window + StretchDIBits + GetOpenFileNameW + Drag & Drop + 60 FPS spring timer.
 //! - Linux: raw X11 protocol over Unix socket ($DISPLAY), zero libX11.so needed (works in static musl & AppImage).
 
 use crate::m3_gui::{Canvas, GuiApp, WIN_H, WIN_W};
@@ -154,6 +154,10 @@ mod win_host {
         fn AdjustWindowRect(r: *mut RectW, style: u32, menu: i32) -> i32;
         fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
         fn UpdateWindow(hwnd: Hwnd) -> i32;
+        fn SetTimer(hwnd: Hwnd, id: usize, elapse_ms: u32, proc: *const c_void) -> usize;
+        fn KillTimer(hwnd: Hwnd, id: usize) -> i32;
+        fn SetCapture(hwnd: Hwnd) -> Hwnd;
+        fn ReleaseCapture() -> i32;
     }
 
     #[link(name = "kernel32")]
@@ -195,8 +199,10 @@ mod win_host {
     const WM_DESTROY: u32 = 0x0002;
     const WM_PAINT: u32 = 0x000F;
     const WM_CHAR: u32 = 0x0102;
+    const WM_TIMER: u32 = 0x0113;
     const WM_MOUSEMOVE: u32 = 0x0200;
     const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
     const WM_DROPFILES: u32 = 0x0233;
     const WS_OVERLAPPED: u32 = 0x00000000;
     const WS_CAPTION: u32 = 0x00C00000;
@@ -206,18 +212,30 @@ mod win_host {
     const SW_SHOW: i32 = 5;
     const CW_USEDEFAULT: i32 = -2147483648;
     const SRCCOPY: u32 = 0x00CC0020;
+    const ANIM_TIMER_ID: usize = 1;
 
     struct State {
         app: *mut GuiApp,
-        action: *mut dyn FnMut(&mut GuiApp, &str),
+        action: *mut (dyn FnMut(&mut GuiApp, &str) + 'static),
         canvas: Canvas,
         hwnd: Hwnd,
+        timer_on: bool,
     }
 
     static mut G_STATE: *mut State = null_mut();
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn ensure_anim_timer(st: &mut State, need: bool) {
+        if need && !st.timer_on {
+            SetTimer(st.hwnd, ANIM_TIMER_ID, 16, null());
+            st.timer_on = true;
+        } else if !need && st.timer_on {
+            KillTimer(st.hwnd, ANIM_TIMER_ID);
+            st.timer_on = false;
+        }
     }
 
     fn browse_file(hwnd: Hwnd) -> Option<String> {
@@ -240,7 +258,7 @@ mod win_host {
             n_max_file_title: 0,
             lpstr_initial_dir: null(),
             lpstr_title: title.as_ptr(),
-            flags: 0x0008_0000 | 0x0000_1000, // EXPLORER | FILEMUSTEXIST
+            flags: 0x0008_0000 | 0x0000_1000,
             n_file_offset: 0,
             n_file_extension: 0,
             lpstr_def_ext: null(),
@@ -276,10 +294,10 @@ mod win_host {
                     let bmi = BitmapInfoHeader {
                         bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
                         bi_width: WIN_W as i32,
-                        bi_height: -(WIN_H as i32), // top-down DIB
+                        bi_height: -(WIN_H as i32),
                         bi_planes: 1,
                         bi_bit_count: 32,
-                        bi_compression: 0, // BI_RGB
+                        bi_compression: 0,
                         bi_size_image: 0,
                         bi_x_pels_per_meter: 0,
                         bi_y_pels_per_meter: 0,
@@ -302,20 +320,36 @@ mod win_host {
                         SRCCOPY,
                     );
                     EndPaint(hwnd, &ps);
+                    ensure_anim_timer(st, app.needs_anim);
+                    0
+                }
+                WM_TIMER => {
+                    if wp == ANIM_TIMER_ID {
+                        InvalidateRect(hwnd, null(), 0);
+                    }
                     0
                 }
                 WM_MOUSEMOVE => {
                     app.mouse_x = (lp & 0xFFFF) as i16 as i32;
                     app.mouse_y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+                    ensure_anim_timer(st, true);
                     InvalidateRect(hwnd, null(), 0);
                     0
                 }
                 WM_LBUTTONDOWN => {
                     let x = (lp & 0xFFFF) as i16 as i32;
                     let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
-                    app.mouse_x = x;
-                    app.mouse_y = y;
-                    if let Some(act) = app.handle_click(x, y) {
+                    SetCapture(hwnd);
+                    app.handle_mouse_down(x, y);
+                    ensure_anim_timer(st, true);
+                    InvalidateRect(hwnd, null(), 0);
+                    0
+                }
+                WM_LBUTTONUP => {
+                    let x = (lp & 0xFFFF) as i16 as i32;
+                    let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+                    ReleaseCapture();
+                    if let Some(act) = app.handle_mouse_up(x, y) {
                         if act == "browse" {
                             if let Some(p) = browse_file(hwnd) {
                                 app.input_path = p;
@@ -325,6 +359,7 @@ mod win_host {
                             (*st.action)(app, &act);
                         }
                     }
+                    ensure_anim_timer(st, true);
                     InvalidateRect(hwnd, null(), 0);
                     0
                 }
@@ -348,6 +383,10 @@ mod win_host {
                     0
                 }
                 WM_DESTROY => {
+                    if st.timer_on {
+                        KillTimer(hwnd, ANIM_TIMER_ID);
+                        st.timer_on = false;
+                    }
                     PostQuitMessage(0);
                     0
                 }
@@ -390,6 +429,7 @@ mod win_host {
                 action: action_ptr,
                 canvas: Canvas::new(WIN_W, WIN_H),
                 hwnd: null_mut(),
+                timer_on: false,
             };
             G_STATE = &mut st;
 
@@ -433,8 +473,9 @@ mod x11_host {
     //! Pure-Rust raw X11 v11 protocol client over Unix domain socket ($DISPLAY).
     //! Zero libX11 dependency — runs natively on Ubuntu, Debian, Fedora, Arch, XWayland, and AppImage!
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::{ErrorKind, Read, Write};
     use std::os::unix::net::UnixStream;
+    use std::time::Duration;
 
     fn connect_display() -> Result<UnixStream, String> {
         let disp = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string());
@@ -451,7 +492,6 @@ mod x11_host {
 
     pub fn run(app: &mut GuiApp, action: &mut dyn FnMut(&mut GuiApp, &str)) -> Result<(), String> {
         let mut sock = connect_display()?;
-        // X11 setup request (little-endian 'l', protocol 11.0, no auth)
         let setup = [b'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         sock.write_all(&setup).map_err(|e| e.to_string())?;
 
@@ -479,37 +519,37 @@ mod x11_host {
         let wid = res_id_base | 1;
         let gc = res_id_base | 2;
 
-        // CreateWindow (opcode 1) with Exposure | ButtonPress | PointerMotion | KeyPress
+        // CreateWindow with Exposure | ButtonPress | ButtonRelease | PointerMotion | KeyPress
         let mut cw = Vec::with_capacity(36);
         cw.push(1);
         cw.push(root_depth);
-        cw.extend_from_slice(&9u16.to_le_bytes()); // length in 4-byte words
+        cw.extend_from_slice(&9u16.to_le_bytes());
         cw.extend_from_slice(&wid.to_le_bytes());
         cw.extend_from_slice(&root_win.to_le_bytes());
         cw.extend_from_slice(&100i16.to_le_bytes());
         cw.extend_from_slice(&100i16.to_le_bytes());
         cw.extend_from_slice(&(WIN_W as u16).to_le_bytes());
         cw.extend_from_slice(&(WIN_H as u16).to_le_bytes());
-        cw.extend_from_slice(&0u16.to_le_bytes()); // border width
-        cw.extend_from_slice(&1u16.to_le_bytes()); // InputOutput
-        cw.extend_from_slice(&0u32.to_le_bytes()); // CopyFromParent visual
-        cw.extend_from_slice(&0x0000_0800u32.to_le_bytes()); // CWEventMask
-        let event_mask: u32 = (1 << 15) | (1 << 2) | (1 << 6) | (1 << 0); // Exposure | ButtonPress | PointerMotion | KeyPress
+        cw.extend_from_slice(&0u16.to_le_bytes());
+        cw.extend_from_slice(&1u16.to_le_bytes());
+        cw.extend_from_slice(&0u32.to_le_bytes());
+        cw.extend_from_slice(&0x0000_0800u32.to_le_bytes());
+        let event_mask: u32 = (1 << 15) | (1 << 2) | (1 << 3) | (1 << 6) | (1 << 0);
         cw.extend_from_slice(&event_mask.to_le_bytes());
         sock.write_all(&cw).map_err(|e| e.to_string())?;
 
-        // Set window title via ChangeProperty (opcode 18, WM_NAME=39, STRING=31)
+        // WM_NAME
         let title_bytes = format!("{} - Material 3 Expressive", app.title);
         let tlen = title_bytes.len();
         let pad = (4 - (tlen % 4)) % 4;
         let wlen = (24 + tlen + pad) / 4;
         let mut cp = Vec::with_capacity(wlen * 4);
         cp.push(18);
-        cp.push(0); // Replace
+        cp.push(0);
         cp.extend_from_slice(&(wlen as u16).to_le_bytes());
         cp.extend_from_slice(&wid.to_le_bytes());
-        cp.extend_from_slice(&39u32.to_le_bytes()); // WM_NAME
-        cp.extend_from_slice(&31u32.to_le_bytes()); // STRING
+        cp.extend_from_slice(&39u32.to_le_bytes());
+        cp.extend_from_slice(&31u32.to_le_bytes());
         cp.push(8);
         cp.extend_from_slice(&[0; 3]);
         cp.extend_from_slice(&(tlen as u32).to_le_bytes());
@@ -517,7 +557,7 @@ mod x11_host {
         cp.resize(wlen * 4, 0);
         sock.write_all(&cp).map_err(|e| e.to_string())?;
 
-        // CreateGC (opcode 55)
+        // CreateGC
         let mut cg = Vec::with_capacity(16);
         cg.push(55);
         cg.push(0);
@@ -527,7 +567,7 @@ mod x11_host {
         cg.extend_from_slice(&0u32.to_le_bytes());
         sock.write_all(&cg).map_err(|e| e.to_string())?;
 
-        // MapWindow (opcode 8)
+        // MapWindow
         let mut mw = Vec::with_capacity(8);
         mw.push(8);
         mw.push(0);
@@ -538,16 +578,14 @@ mod x11_host {
         let mut canvas = Canvas::new(WIN_W, WIN_H);
         let draw_frame = |s: &mut UnixStream, app: &mut GuiApp, canvas: &mut Canvas| -> Result<(), String> {
             app.render(canvas);
-            // Send in horizontal strips (<= 16 rows per PutImage to stay well under 64KB X11 request limit)
             let strip_h = 16usize;
             let mut y = 0usize;
             while y < WIN_H {
                 let h = strip_h.min(WIN_H - y);
-                let pixel_bytes = WIN_W * h * 4;
-                let total_bytes = 24 + pixel_bytes;
+                let total_bytes = 24 + WIN_W * h * 4;
                 let mut pkt = Vec::with_capacity(total_bytes);
-                pkt.push(72); // PutImage
-                pkt.push(2); // ZPixmap
+                pkt.push(72);
+                pkt.push(2);
                 pkt.extend_from_slice(&((total_bytes / 4) as u16).to_le_bytes());
                 pkt.extend_from_slice(&wid.to_le_bytes());
                 pkt.extend_from_slice(&gc.to_le_bytes());
@@ -555,7 +593,7 @@ mod x11_host {
                 pkt.extend_from_slice(&(h as u16).to_le_bytes());
                 pkt.extend_from_slice(&0i16.to_le_bytes());
                 pkt.extend_from_slice(&(y as i16).to_le_bytes());
-                pkt.push(0); // left-pad
+                pkt.push(0);
                 pkt.push(root_depth);
                 pkt.extend_from_slice(&[0, 0]);
                 for row in y..y + h {
@@ -571,51 +609,54 @@ mod x11_host {
         };
 
         draw_frame(&mut sock, app, &mut canvas)?;
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(16)));
 
         let mut ev = [0u8; 32];
         loop {
-            if sock.read_exact(&mut ev).is_err() {
-                break;
-            }
-            let code = ev[0] & 0x7F;
-            match code {
-                12 => {
-                    // Expose
-                    let _ = draw_frame(&mut sock, app, &mut canvas);
-                }
-                6 => {
-                    // MotionNotify
-                    app.mouse_x = i16::from_le_bytes([ev[24], ev[25]]) as i32;
-                    app.mouse_y = i16::from_le_bytes([ev[26], ev[27]]) as i32;
-                    let _ = draw_frame(&mut sock, app, &mut canvas);
-                }
-                4 => {
-                    // ButtonPress
-                    let x = i16::from_le_bytes([ev[24], ev[25]]) as i32;
-                    let y = i16::from_le_bytes([ev[26], ev[27]]) as i32;
-                    app.mouse_x = x;
-                    app.mouse_y = y;
-                    if let Some(act) = app.handle_click(x, y) {
-                        if act == "browse" {
-                            app.focus = crate::m3_gui::FocusField::Input;
-                            app.logs = vec!["Type path directly into the SOURCE box or pass file via CLI.".to_string()];
-                        } else {
-                            action(app, &act);
+            match sock.read_exact(&mut ev) {
+                Ok(()) => {
+                    let code = ev[0] & 0x7F;
+                    match code {
+                        12 => {
+                            let _ = draw_frame(&mut sock, app, &mut canvas);
                         }
+                        6 => {
+                            app.mouse_x = i16::from_le_bytes([ev[24], ev[25]]) as i32;
+                            app.mouse_y = i16::from_le_bytes([ev[26], ev[27]]) as i32;
+                            app.needs_anim = true;
+                        }
+                        4 => {
+                            let x = i16::from_le_bytes([ev[24], ev[25]]) as i32;
+                            let y = i16::from_le_bytes([ev[26], ev[27]]) as i32;
+                            app.handle_mouse_down(x, y);
+                        }
+                        5 => {
+                            let x = i16::from_le_bytes([ev[24], ev[25]]) as i32;
+                            let y = i16::from_le_bytes([ev[26], ev[27]]) as i32;
+                            if let Some(act) = app.handle_mouse_up(x, y) {
+                                if act == "browse" {
+                                    app.focus = crate::m3_gui::FocusField::Input;
+                                    app.logs = vec!["Type path directly into SOURCE box or pass file via CLI.".to_string()];
+                                } else {
+                                    action(app, &act);
+                                }
+                            }
+                        }
+                        2 => {
+                            if ev[1] == 9 {
+                                break;
+                            }
+                        }
+                        _ => {}
                     }
                     let _ = draw_frame(&mut sock, app, &mut canvas);
                 }
-                2 => {
-                    // KeyPress: Esc (keycode 9) closes window
-                    let kc = ev[1];
-                    if kc == 9 {
-                        break;
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                    if app.needs_anim {
+                        let _ = draw_frame(&mut sock, app, &mut canvas);
                     }
                 }
-                0 => {
-                    // X11 Error packet (ignore benign)
-                }
-                _ => {}
+                Err(_) => break,
             }
         }
         Ok(())

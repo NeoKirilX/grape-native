@@ -1,12 +1,121 @@
-//! Pure-Rust Material 3 / Material 3 Expressive software UI renderer & state machine.
-//! Zero external crates. Renders crisp SDF rounded shapes, tonal elevation layers,
-//! expressive pill chips, FAB buttons, switches, and proportional bitmap text into a
-//! 32-bit BGRA framebuffer displayed by Win32 (Windows) or raw X11 Unix socket (Linux).
+//! Pure-Rust Material 3 Expressive UI renderer & spring-physics state machine.
+//! - Embedded 4x-supersampled Google Nunito (SIL OFL 1.1) ASCII + Cyrillic alpha atlas (`NUN2`).
+//! - Underdamped spring physics for expressive bounce, hover expand, press squish, and shape morphing
+//!   (pill <-> rounded square) + SDF-clipped tactile ink ripples.
+//! - Zero external crates — identical rendering on Windows and Linux/AppImage.
 
 #![allow(dead_code)]
 
+use std::collections::HashMap;
+
 pub const WIN_W: usize = 900;
 pub const WIN_H: usize = 640;
+
+const NUNITO_DATA: &[u8] = include_bytes!("nunito_font.bin");
+
+#[derive(Clone, Copy)]
+struct GlyphMeta {
+    code: u32,
+    w: u16,
+    h: u16,
+    off_x: i16,
+    off_y: i16,
+    adv_x: u16,
+    data_off: u32,
+}
+
+struct FontTier {
+    px: u16,
+    ascent: u16,
+    _line_h: u16,
+    glyphs: Vec<GlyphMeta>,
+    map: HashMap<u32, usize>,
+}
+
+fn read_u16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+fn read_i16(b: &[u8], off: usize) -> i16 {
+    i16::from_le_bytes([b[off], b[off + 1]])
+}
+fn read_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+struct NunitoAtlas {
+    tiers: Vec<FontTier>,
+    atlas: &'static [u8],
+}
+
+impl NunitoAtlas {
+    fn parse() -> Self {
+        let magic = read_u32(NUNITO_DATA, 0);
+        debug_assert_eq!(magic, 0x4E55_4E32);
+        let num_tiers = read_u32(NUNITO_DATA, 4) as usize;
+        let mut off = 8usize;
+        let mut tiers = Vec::with_capacity(num_tiers);
+        for _ in 0..num_tiers {
+            let px = read_u16(NUNITO_DATA, off);
+            let ascent = read_u16(NUNITO_DATA, off + 2);
+            let line_h = read_u16(NUNITO_DATA, off + 4);
+            let gcount = read_u16(NUNITO_DATA, off + 6) as usize;
+            off += 8;
+            let mut glyphs = Vec::with_capacity(gcount);
+            let mut map = HashMap::with_capacity(gcount);
+            for i in 0..gcount {
+                let code = read_u32(NUNITO_DATA, off);
+                let w = read_u16(NUNITO_DATA, off + 4);
+                let h = read_u16(NUNITO_DATA, off + 6);
+                let off_x = read_i16(NUNITO_DATA, off + 8);
+                let off_y = read_i16(NUNITO_DATA, off + 10);
+                let adv_x = read_u16(NUNITO_DATA, off + 12);
+                let data_off = read_u32(NUNITO_DATA, off + 14);
+                map.insert(code, i);
+                glyphs.push(GlyphMeta {
+                    code,
+                    w,
+                    h,
+                    off_x,
+                    off_y,
+                    adv_x,
+                    data_off,
+                });
+                off += 18;
+            }
+            tiers.push(FontTier {
+                px,
+                ascent,
+                _line_h: line_h,
+                glyphs,
+                map,
+            });
+        }
+        let atlas_len = read_u32(NUNITO_DATA, off) as usize;
+        off += 4;
+        let atlas = &NUNITO_DATA[off..off + atlas_len];
+        Self { tiers, atlas }
+    }
+
+    fn glyph(&self, tier: usize, ch: char) -> GlyphMeta {
+        let t = &self.tiers[tier.min(self.tiers.len() - 1)];
+        let c = ch as u32;
+        if let Some(&idx) = t.map.get(&c) {
+            t.glyphs[idx]
+        } else if let Some(&idx) = t.map.get(&(b'?' as u32)) {
+            t.glyphs[idx]
+        } else {
+            GlyphMeta {
+                code: 32,
+                w: 0,
+                h: 0,
+                off_x: 0,
+                off_y: 0,
+                adv_x: 6,
+                data_off: 0,
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -25,10 +134,8 @@ pub struct Palette {
     pub outline: u32,
     pub on_surface: u32,
     pub on_surface_variant: u32,
-    pub error: u32,
     pub error_container: u32,
     pub on_error_container: u32,
-    pub success: u32,
     pub success_container: u32,
     pub on_success_container: u32,
     pub log_bg: u32,
@@ -51,10 +158,8 @@ pub const LIGHT: Palette = Palette {
     outline: 0x00CAC4D0,
     on_surface: 0x001D1B20,
     on_surface_variant: 0x0049454F,
-    error: 0x00B3261E,
     error_container: 0x00F9DEDC,
     on_error_container: 0x00410E0B,
-    success: 0x00146C2E,
     success_container: 0x00C4EED0,
     on_success_container: 0x00072711,
     log_bg: 0x001D1B20,
@@ -77,10 +182,8 @@ pub const DARK: Palette = Palette {
     outline: 0x0049454F,
     on_surface: 0x00E6E0E9,
     on_surface_variant: 0x00CAC4D0,
-    error: 0x00F2B8B5,
     error_container: 0x008C1D18,
     on_error_container: 0x00F9DEDC,
-    success: 0x006DD58C,
     success_container: 0x000F5223,
     on_success_container: 0x00C4EED0,
     log_bg: 0x000E0D12,
@@ -104,10 +207,65 @@ impl Rect {
     }
 }
 
+/// Damped spring for Material 3 Expressive motion (playful overshoot & smooth settle).
+#[derive(Clone, Copy)]
+struct Spring {
+    val: f32,
+    vel: f32,
+}
+
+impl Spring {
+    fn new(v: f32) -> Self {
+        Self { val: v, vel: 0.0 }
+    }
+    /// Advances spring toward `target`. Returns true if still moving.
+    fn step(&mut self, target: f32, dt: f32, stiffness: f32, damping: f32) -> bool {
+        let force = (target - self.val) * stiffness - self.vel * damping;
+        self.vel += force * dt;
+        self.val += self.vel * dt;
+        if (target - self.val).abs() < 0.01 && self.vel.abs() < 0.02 {
+            self.val = target;
+            self.vel = 0.0;
+            false
+        } else {
+            true
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AnimState {
+    hover: Spring,  // 0..1
+    press: Spring,  // 0..1 (underdamped bounce!)
+    radius: Spring, // corner radius in px (morphs pill <-> squircle!)
+    sel: Spring,    // 0..1 selection state for chips / switch
+}
+
+impl AnimState {
+    fn new(init_radius: f32, init_sel: f32) -> Self {
+        Self {
+            hover: Spring::new(0.0),
+            press: Spring::new(0.0),
+            radius: Spring::new(init_radius),
+            sel: Spring::new(init_sel),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Ripple {
+    id: String,
+    cx: f32,
+    cy: f32,
+    t: f32, // 0..1
+    color: u32,
+}
+
 pub struct Canvas {
     pub w: usize,
     pub h: usize,
     pub buf: Vec<u32>,
+    font: NunitoAtlas,
 }
 
 impl Canvas {
@@ -116,6 +274,7 @@ impl Canvas {
             w,
             h,
             buf: vec![0; w * h],
+            font: NunitoAtlas::parse(),
         }
     }
 
@@ -151,136 +310,167 @@ impl Canvas {
         self.buf[idx] = (rr << 16) | (rg << 8) | rb;
     }
 
-    /// Anti-aliased SDF rounded rectangle.
-    pub fn fill_round_rect(&mut self, r: Rect, radius: f32, color: u32) {
-        let rad = radius.min((r.w as f32) * 0.5).min((r.h as f32) * 0.5);
+    #[inline]
+    fn sdf_round_rect(px: f32, py: f32, r: Rect, rad: f32) -> f32 {
         let cx = (r.x as f32) + (r.w as f32) * 0.5;
         let cy = (r.y as f32) + (r.h as f32) * 0.5;
         let hw = (r.w as f32) * 0.5 - rad;
         let hh = (r.h as f32) * 0.5 - rad;
+        let dx = (px - cx).abs() - hw;
+        let dy = (py - cy).abs() - hh;
+        let qx = dx.max(0.0);
+        let qy = dy.max(0.0);
+        (qx * qx + qy * qy).sqrt() + dx.max(dy).min(0.0) - rad
+    }
 
+    /// Anti-aliased SDF rounded rectangle.
+    pub fn fill_round_rect(&mut self, r: Rect, radius: f32, color: u32) {
+        let rad = radius.clamp(0.0, ((r.w.min(r.h)) as f32) * 0.5);
         let x0 = (r.x - 1).max(0);
         let y0 = (r.y - 1).max(0);
         let x1 = (r.x + r.w + 1).min(self.w as i32);
         let y1 = (r.y + r.h + 1).min(self.h as i32);
 
         for y in y0..y1 {
-            let dy = ((y as f32) + 0.5 - cy).abs() - hh;
-            let qy = dy.max(0.0);
+            let py = (y as f32) + 0.5;
             for x in x0..x1 {
-                let dx = ((x as f32) + 0.5 - cx).abs() - hw;
-                let qx = dx.max(0.0);
-                let dist = (qx * qx + qy * qy).sqrt() + dx.max(dy).min(0.0) - rad;
+                let dist = Self::sdf_round_rect((x as f32) + 0.5, py, r, rad);
                 if dist < 0.75 {
-                    let cov = (0.5 - dist).clamp(0.0, 1.0);
-                    self.blend_px(x, y, color, cov);
+                    self.blend_px(x, y, color, (0.5 - dist).clamp(0.0, 1.0));
                 }
             }
         }
     }
 
-    /// Anti-aliased rounded rectangle outline.
-    pub fn stroke_round_rect(&mut self, r: Rect, radius: f32, thickness: f32, color: u32) {
-        let rad = radius.min((r.w as f32) * 0.5).min((r.h as f32) * 0.5);
-        let cx = (r.x as f32) + (r.w as f32) * 0.5;
-        let cy = (r.y as f32) + (r.h as f32) * 0.5;
-        let hw = (r.w as f32) * 0.5 - rad;
-        let hh = (r.h as f32) * 0.5 - rad;
-        let half_t = thickness * 0.5;
+    /// Tactile ripple circle clipped inside a morphing rounded rectangle.
+    fn draw_ripple_clipped(&mut self, r: Rect, radius: f32, rip: &Ripple) {
+        let rad = radius.clamp(0.0, ((r.w.min(r.h)) as f32) * 0.5);
+        let max_d = ((r.w * r.w + r.h * r.h) as f32).sqrt() * 0.92;
+        let cur_r = max_d * (1.0 - (1.0 - rip.t).powi(3));
+        let alpha = (1.0 - rip.t).powf(1.4) * 0.28;
+        if alpha <= 0.005 {
+            return;
+        }
+        let x0 = (r.x - 1).max(0);
+        let y0 = (r.y - 1).max(0);
+        let x1 = (r.x + r.w + 1).min(self.w as i32);
+        let y1 = (r.y + r.h + 1).min(self.h as i32);
 
+        for y in y0..y1 {
+            let py = (y as f32) + 0.5;
+            for x in x0..x1 {
+                let px = (x as f32) + 0.5;
+                let d_rect = Self::sdf_round_rect(px, py, r, rad);
+                if d_rect >= 0.75 {
+                    continue;
+                }
+                let d_circ = ((px - rip.cx).powi(2) + (py - rip.cy).powi(2)).sqrt() - cur_r;
+                if d_circ < 0.75 {
+                    let mask = (0.5 - d_rect).clamp(0.0, 1.0) * (0.5 - d_circ).clamp(0.0, 1.0);
+                    self.blend_px(x, y, rip.color, alpha * mask);
+                }
+            }
+        }
+    }
+
+    pub fn stroke_round_rect(&mut self, r: Rect, radius: f32, thickness: f32, color: u32) {
+        let rad = radius.clamp(0.0, ((r.w.min(r.h)) as f32) * 0.5);
+        let half_t = thickness * 0.5;
         let x0 = (r.x - 2).max(0);
         let y0 = (r.y - 2).max(0);
         let x1 = (r.x + r.w + 2).min(self.w as i32);
         let y1 = (r.y + r.h + 2).min(self.h as i32);
 
         for y in y0..y1 {
-            let dy = ((y as f32) + 0.5 - cy).abs() - hh;
-            let qy = dy.max(0.0);
+            let py = (y as f32) + 0.5;
             for x in x0..x1 {
-                let dx = ((x as f32) + 0.5 - cx).abs() - hw;
-                let qx = dx.max(0.0);
-                let dist = (qx * qx + qy * qy).sqrt() + dx.max(dy).min(0.0) - rad;
+                let dist = Self::sdf_round_rect((x as f32) + 0.5, py, r, rad);
                 let ad = dist.abs() - half_t;
                 if ad < 0.75 {
-                    let cov = (0.5 - ad).clamp(0.0, 1.0);
-                    self.blend_px(x, y, color, cov);
+                    self.blend_px(x, y, color, (0.5 - ad).clamp(0.0, 1.0));
                 }
             }
         }
     }
 
-    pub fn text_width(&self, s: &str, scale: i32) -> i32 {
-        (s.chars().count() as i32) * 6 * scale - scale
+    pub fn text_width(&self, s: &str, tier: usize) -> i32 {
+        let mut w = 0i32;
+        for ch in s.chars() {
+            if ch != '\n' {
+                w += self.font.glyph(tier, ch).adv_x as i32;
+            }
+        }
+        w
     }
 
-    pub fn draw_text(&mut self, mut x: i32, y: i32, s: &str, scale: i32, color: u32) {
-        let sc = scale.max(1);
+    pub fn draw_text_baseline(&mut self, mut pen_x: i32, baseline_y: i32, s: &str, tier: usize, color: u32) {
+        let t_idx = tier.min(self.font.tiers.len() - 1);
         for ch in s.chars() {
             if ch == '\n' {
                 continue;
             }
-            let glyph = glyph_5x7(ch);
-            for (row, &bits) in glyph.iter().enumerate() {
-                for col in 0..5 {
-                    if (bits & (1 << (4 - col))) != 0 {
-                        for sy in 0..sc {
-                            for sx in 0..sc {
-                                self.blend_px(
-                                    x + (col as i32) * sc + sx,
-                                    y + (row as i32) * sc + sy,
-                                    color,
-                                    1.0,
-                                );
-                            }
+            let g = self.font.glyph(t_idx, ch);
+            if g.w > 0 && g.h > 0 {
+                let gx = pen_x + g.off_x as i32;
+                let gy = baseline_y + g.off_y as i32;
+                let base = g.data_off as usize;
+                for row in 0..(g.h as usize) {
+                    let row_off = base + row * (g.w as usize);
+                    for col in 0..(g.w as usize) {
+                        let a = self.font.atlas[row_off + col];
+                        if a > 2 {
+                            self.blend_px(gx + col as i32, gy + row as i32, color, (a as f32) / 255.0);
                         }
                     }
                 }
             }
-            x += 6 * sc;
+            pen_x += g.adv_x as i32;
         }
     }
 
-    pub fn draw_text_centered(&mut self, r: Rect, s: &str, scale: i32, color: u32) {
-        let tw = self.text_width(s, scale);
-        let th = 7 * scale;
+    pub fn draw_text(&mut self, x: i32, y: i32, s: &str, tier: usize, color: u32) {
+        let asc = self.font.tiers[tier.min(self.font.tiers.len() - 1)].ascent as i32;
+        self.draw_text_baseline(x, y + asc, s, tier, color);
+    }
+
+    pub fn draw_text_centered(&mut self, r: Rect, s: &str, tier: usize, color: u32) {
+        let tw = self.text_width(s, tier);
+        let px = self.font.tiers[tier.min(self.font.tiers.len() - 1)].px as i32;
         let tx = r.x + (r.w - tw) / 2;
-        let ty = r.y + (r.h - th) / 2;
-        self.draw_text(tx, ty, s, scale, color);
+        let cap_h = (px * 70) / 100;
+        let baseline_y = r.y + (r.h + cap_h) / 2;
+        self.draw_text_baseline(tx, baseline_y, s, tier, color);
     }
 
-    pub fn draw_text_clipped(&mut self, x: i32, y: i32, max_w: i32, s: &str, scale: i32, color: u32) {
-        let char_w = 6 * scale;
-        let max_chars = ((max_w / char_w).max(1)) as usize;
+    pub fn draw_text_clipped(&mut self, x: i32, y: i32, max_w: i32, s: &str, tier: usize, color: u32) {
+        if self.text_width(s, tier) <= max_w {
+            self.draw_text(x, y, s, tier, color);
+            return;
+        }
         let chars: Vec<char> = s.chars().collect();
-        if chars.len() <= max_chars {
-            self.draw_text(x, y, s, scale, color);
-        } else {
-            let mut clipped: String = "...".to_string();
-            let keep = max_chars.saturating_sub(3);
+        let mut keep = chars.len();
+        while keep > 0 {
             let tail: String = chars[chars.len() - keep..].iter().collect();
-            clipped.push_str(&tail);
-            self.draw_text(x, y, &clipped, scale, color);
+            let cand = format!("…{}", tail);
+            if self.text_width(&cand, tier) <= max_w {
+                self.draw_text(x, y, &cand, tier, color);
+                return;
+            }
+            keep -= 1;
         }
+        self.draw_text(x, y, "…", tier, color);
     }
+}
 
-    pub fn draw_button(
-        &mut self,
-        r: Rect,
-        label: &str,
-        bg: u32,
-        fg: u32,
-        border: Option<u32>,
-        radius: f32,
-        scale: i32,
-        hovered: bool,
-    ) {
-        let fill = if hovered { brighten(bg, 14) } else { bg };
-        self.fill_round_rect(r, radius, fill);
-        if let Some(bc) = border {
-            self.stroke_round_rect(r, radius, 1.5, bc);
-        }
-        self.draw_text_centered(r, label, scale, fg);
-    }
+fn lerp_color(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |ca: u32, cb: u32| -> u32 {
+        ((ca as f32) * (1.0 - t) + (cb as f32) * t).clamp(0.0, 255.0) as u32
+    };
+    let r = mix((a >> 16) & 0xFF, (b >> 16) & 0xFF);
+    let g = mix((a >> 8) & 0xFF, (b >> 8) & 0xFF);
+    let bl = mix(a & 0xFF, b & 0xFF);
+    (r << 16) | (g << 8) | bl
 }
 
 fn brighten(c: u32, amt: i32) -> u32 {
@@ -291,15 +481,10 @@ fn brighten(c: u32, amt: i32) -> u32 {
 }
 
 #[derive(Clone)]
-pub struct GuiAction {
-    pub kind: &'static str,
-}
-
-#[derive(Clone)]
 pub struct TargetChip {
     pub id: String,
     pub label: String,
-    pub group: &'static str, // "primary" or "alt" (e.g. RISC-V vs Xtensa)
+    pub group: &'static str,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -333,8 +518,12 @@ pub struct GuiApp {
     pub logs: Vec<String>,
     pub mouse_x: i32,
     pub mouse_y: i32,
+    pub pressed_id: Option<String>,
     pub focus: FocusField,
     pub hitboxes: Vec<(Rect, String)>,
+    anims: HashMap<String, AnimState>,
+    ripples: Vec<Ripple>,
+    pub needs_anim: bool,
 }
 
 impl GuiApp {
@@ -353,7 +542,7 @@ impl GuiApp {
             title: title.to_string(),
             subtitle: subtitle.to_string(),
             badge: badge.to_string(),
-            dark: true, // Material 3 Expressive dark looks awesome by default
+            dark: true,
             input_path: default_input.to_string(),
             output_path: default_output.to_string(),
             targets,
@@ -362,15 +551,19 @@ impl GuiApp {
             opt_enabled: false,
             can_run,
             status: BuildStatus::Ready,
-            status_text: "READY".to_string(),
+            status_text: "Ready".to_string(),
             logs: vec![
-                format!("{} initialized (Material 3 Expressive UI).", title),
-                "Drop a .manda file, click Browse, or edit the path and hit BUILD.".to_string(),
+                format!("{} initialized (Material 3 Expressive • Google Nunito).", title),
+                "Перетащи .manda файл, нажми Browse или впиши путь и жми Build.".to_string(),
             ],
             mouse_x: -1,
             mouse_y: -1,
+            pressed_id: None,
             focus: FocusField::None,
             hitboxes: Vec::new(),
+            anims: HashMap::new(),
+            ripples: Vec::new(),
+            needs_anim: false,
         }
     }
 
@@ -388,112 +581,186 @@ impl GuiApp {
         &self.targets[self.selected_target].id
     }
 
+    fn anim_target(&mut self, id: &str, base_r: Rect, rest_rad: f32, press_rad: f32, selected: bool, dt: f32) -> (Rect, f32, f32, f32) {
+        let hovered = base_r.contains(self.mouse_x, self.mouse_y);
+        let pressed = self.pressed_id.as_deref() == Some(id);
+        let init_r = if selected { press_rad } else { rest_rad };
+        let st = self
+            .anims
+            .entry(id.to_string())
+            .or_insert_with(|| AnimState::new(init_r, if selected { 1.0 } else { 0.0 }));
+
+        let target_hover = if hovered { 1.0 } else { 0.0 };
+        let target_press = if pressed { 1.0 } else { 0.0 };
+        let target_sel = if selected { 1.0 } else { 0.0 };
+        // M3 Expressive shape morph:
+        // rest = full pill -> selected = rounded square -> pressed = tight squircle!
+        let target_rad = if pressed {
+            press_rad
+        } else if selected {
+            (rest_rad * 0.56).max(press_rad + 1.0)
+        } else {
+            rest_rad
+        };
+
+        // Underdamped spring constants for playful Expressive overshoot bounce!
+        let mut active = false;
+        active |= st.hover.step(target_hover, dt, 460.0, 26.0);
+        active |= st.press.step(target_press, dt, 580.0, 19.0);
+        active |= st.radius.step(target_rad, dt, 520.0, 22.0);
+        active |= st.sel.step(target_sel, dt, 420.0, 24.0);
+        if active {
+            self.needs_anim = true;
+        }
+
+        // Expressive bounce geometry:
+        // hover slightly expands button (+4w, +2h); press squishes (-4w, -3h) & jumps/dips (+2y);
+        // on release, underdamped spring overshoots briefly -> juicy "jump" feel!
+        let dw = (st.hover.val * 5.0 - st.press.val * 6.0).round() as i32;
+        let dh = (st.hover.val * 2.0 - st.press.val * 4.0).round() as i32;
+        let dy = (st.press.val * 2.5 - st.hover.val * 1.2).round() as i32;
+        let mr = Rect::new(
+            base_r.x - dw / 2,
+            base_r.y - dh / 2 + dy,
+            (base_r.w + dw).max(16),
+            (base_r.h + dh).max(16),
+        );
+        let max_rad = (mr.w.min(mr.h) as f32) * 0.5;
+        (mr, st.radius.val.clamp(4.0, max_rad), st.hover.val, st.sel.val)
+    }
+
+    pub fn tick(&mut self, dt: f32) {
+        let dt = dt.clamp(0.001, 0.05);
+        self.needs_anim = false;
+        for rip in &mut self.ripples {
+            rip.t += dt * 2.4;
+        }
+        self.ripples.retain(|r| r.t < 1.0);
+        if !self.ripples.is_empty() {
+            self.needs_anim = true;
+        }
+    }
+
+    fn draw_expressive_btn(
+        &mut self,
+        c: &mut Canvas,
+        id: &str,
+        base_r: Rect,
+        label: &str,
+        bg: u32,
+        fg: u32,
+        border: Option<u32>,
+        rest_rad: f32,
+        press_rad: f32,
+        tier: usize,
+        selected: bool,
+        dt: f32,
+    ) {
+        let (mr, rad, hov, _) = self.anim_target(id, base_r, rest_rad, press_rad, selected, dt);
+        let fill = brighten(bg, (hov * 18.0) as i32);
+        c.fill_round_rect(mr, rad, fill);
+        for rip in &self.ripples {
+            if rip.id == id {
+                c.draw_ripple_clipped(mr, rad, rip);
+            }
+        }
+        if let Some(bc) = border {
+            c.stroke_round_rect(mr, rad, 1.5, bc);
+        }
+        c.draw_text_centered(mr, label, tier, fg);
+        self.hitboxes.push((base_r, id.to_string()));
+    }
+
     pub fn render(&mut self, c: &mut Canvas) {
+        self.tick(1.0 / 60.0);
+        let dt = 1.0 / 60.0;
         let p = if self.dark { DARK } else { LIGHT };
         c.clear(p.bg);
         self.hitboxes.clear();
 
-        let mx = self.mouse_x;
-        let my = self.mouse_y;
-
-        // ---- Top App Bar (M3 Expressive container) ----
-        let top_r = Rect::new(20, 16, WIN_W as i32 - 40, 66);
+        // ---- Top App Bar ----
+        let top_r = Rect::new(20, 16, WIN_W as i32 - 40, 72);
         c.fill_round_rect(top_r, 24.0, p.surface);
 
-        // Brand emblem pill
-        let emblem = Rect::new(36, 29, 40, 40);
-        c.fill_round_rect(emblem, 14.0, p.primary);
+        let emblem = Rect::new(36, 30, 44, 44);
+        c.fill_round_rect(emblem, 15.0, p.primary);
         c.draw_text_centered(emblem, "G", 3, p.on_primary);
 
-        c.draw_text(88, 28, &self.title, 3, p.on_surface);
-        c.draw_text(88, 55, &self.subtitle, 1, p.on_surface_variant);
+        c.draw_text_baseline(92, 49, &self.title, 3, p.on_surface);
+        c.draw_text_baseline(92, 71, &self.subtitle, 0, p.on_surface_variant);
 
-        // Badge pill
-        let bw = c.text_width(&self.badge, 1) + 22;
-        let badge_r = Rect::new(WIN_W as i32 - 148 - bw, 35, bw, 28);
-        c.fill_round_rect(badge_r, 14.0, p.secondary_container);
+        let bw = c.text_width(&self.badge, 1) + 28;
+        let badge_r = Rect::new(WIN_W as i32 - 148 - bw, 36, bw, 32);
+        c.fill_round_rect(badge_r, 16.0, p.secondary_container);
         c.draw_text_centered(badge_r, &self.badge, 1, p.on_secondary_container);
 
-        // Theme toggle pill
-        let theme_r = Rect::new(WIN_W as i32 - 134, 33, 96, 32);
-        let theme_lbl = if self.dark { "LIGHT" } else { "DARK" };
-        c.draw_button(
-            theme_r,
-            theme_lbl,
-            p.surface_high,
-            p.on_surface,
-            Some(p.outline),
-            16.0,
-            1,
-            theme_r.contains(mx, my),
+        let theme_r = Rect::new(WIN_W as i32 - 134, 34, 96, 36);
+        let theme_lbl = if self.dark { "Light" } else { "Dark" };
+        self.draw_expressive_btn(
+            c, "theme", theme_r, theme_lbl,
+            p.surface_high, p.on_surface, Some(p.outline),
+            18.0, 9.0, 1, false, dt,
         );
-        self.hitboxes.push((theme_r, "theme".to_string()));
 
         // ---- Source & Output Card ----
-        let io_card = Rect::new(20, 96, WIN_W as i32 - 40, 128);
+        let io_card = Rect::new(20, 102, WIN_W as i32 - 40, 134);
         c.fill_round_rect(io_card, 24.0, p.surface_low);
 
-        c.draw_text(40, 112, "SOURCE (.manda)", 1, p.primary);
-        let in_box = Rect::new(40, 126, WIN_W as i32 - 200, 32);
+        c.draw_text_baseline(42, 126, "SOURCE (.manda)", 0, p.primary);
+        let in_box = Rect::new(40, 132, WIN_W as i32 - 202, 34);
         c.fill_round_rect(in_box, 12.0, p.surface_high);
         if self.focus == FocusField::Input {
             c.stroke_round_rect(in_box, 12.0, 2.0, p.primary);
         } else {
             c.stroke_round_rect(in_box, 12.0, 1.0, p.outline);
         }
-        c.draw_text_clipped(52, 137, in_box.w - 24, &self.input_path, 1, p.on_surface);
+        c.draw_text_clipped(54, in_box.y + 9, in_box.w - 28, &self.input_path, 1, p.on_surface);
         self.hitboxes.push((in_box, "focus_in".to_string()));
 
-        let browse_r = Rect::new(WIN_W as i32 - 148, 126, 108, 32);
-        c.draw_button(
-            browse_r,
-            "BROWSE",
-            p.primary_container,
-            p.on_primary_container,
-            None,
-            16.0,
-            1,
-            browse_r.contains(mx, my),
+        let browse_r = Rect::new(WIN_W as i32 - 150, 132, 110, 34);
+        self.draw_expressive_btn(
+            c, "browse", browse_r, "Browse",
+            p.primary_container, p.on_primary_container, None,
+            17.0, 9.0, 1, false, dt,
         );
-        self.hitboxes.push((browse_r, "browse".to_string()));
 
-        c.draw_text(40, 168, "OUTPUT PATH", 1, p.primary);
-        let out_box = Rect::new(40, 182, WIN_W as i32 - 200, 30);
+        c.draw_text_baseline(42, 184, "OUTPUT PATH", 0, p.primary);
+        let out_box = Rect::new(40, 190, WIN_W as i32 - 202, 34);
         c.fill_round_rect(out_box, 12.0, p.surface_high);
         if self.focus == FocusField::Output {
             c.stroke_round_rect(out_box, 12.0, 2.0, p.primary);
         } else {
             c.stroke_round_rect(out_box, 12.0, 1.0, p.outline);
         }
-        c.draw_text_clipped(52, 192, out_box.w - 24, &self.output_path, 1, p.on_surface);
+        c.draw_text_clipped(54, out_box.y + 9, out_box.w - 28, &self.output_path, 1, p.on_surface);
         self.hitboxes.push((out_box, "focus_out".to_string()));
 
-        if let Some(ref olbl) = self.opt_label {
-            let opt_r = Rect::new(WIN_W as i32 - 148, 182, 108, 30);
-            let (bg, fg) = if self.opt_enabled {
-                (p.tertiary_container, p.on_tertiary_container)
-            } else {
-                (p.surface_high, p.on_surface_variant)
-            };
-            let prefix = if self.opt_enabled { "[X] " } else { "[ ] " };
-            c.draw_button(
-                opt_r,
-                &format!("{}{}", prefix, olbl),
-                bg,
-                fg,
-                Some(p.outline),
-                15.0,
-                1,
-                opt_r.contains(mx, my),
-            );
+        if let Some(ref olbl) = self.opt_label.clone() {
+            let opt_r = Rect::new(WIN_W as i32 - 150, 190, 110, 34);
+            let (mr, rad, hov, sel) = self.anim_target("opt", opt_r, 17.0, 10.0, self.opt_enabled, dt);
+            let bg = lerp_color(p.surface_high, p.tertiary_container, sel);
+            let fg = lerp_color(p.on_surface_variant, p.on_tertiary_container, sel);
+            c.fill_round_rect(mr, rad, brighten(bg, (hov * 16.0) as i32));
+            for rip in &self.ripples {
+                if rip.id == "opt" {
+                    c.draw_ripple_clipped(mr, rad, rip);
+                }
+            }
+            c.stroke_round_rect(mr, rad, 1.5, lerp_color(p.outline, p.primary, sel));
+            // Expressive sliding switch dot inside pill
+            let dot_size = (10.0 + sel * 4.0).round() as i32;
+            let dot_r = Rect::new(mr.x + 12, mr.y + (mr.h - dot_size) / 2, dot_size, dot_size);
+            c.fill_round_rect(dot_r, dot_size as f32 * 0.5, lerp_color(p.outline, p.primary, sel));
+            let text_r = Rect::new(mr.x + 26, mr.y, mr.w - 34, mr.h);
+            c.draw_text_centered(text_r, olbl, 1, fg);
             self.hitboxes.push((opt_r, "opt".to_string()));
         }
 
-        // ---- Targets Card (Expressive Pill Grid) ----
-        let tgt_h = if self.targets.len() > 6 { 136 } else { 88 };
-        let tgt_card = Rect::new(20, 238, WIN_W as i32 - 40, tgt_h);
+        // ---- Targets Card ----
+        let tgt_h = if self.targets.len() > 6 { 138 } else { 90 };
+        let tgt_card = Rect::new(20, 250, WIN_W as i32 - 40, tgt_h);
         c.fill_round_rect(tgt_card, 24.0, p.surface_low);
-        c.draw_text(40, 254, "TARGET ARCHITECTURE", 1, p.primary);
+        c.draw_text_baseline(42, 274, "TARGET ARCHITECTURE", 0, p.primary);
 
         let cols = if self.targets.len() > 7 {
             7
@@ -502,13 +769,14 @@ impl GuiApp {
         };
         let gap = 8;
         let inner_w = (WIN_W as i32 - 80) - gap * (cols as i32 - 1);
-        let chip_w = (inner_w / (cols as i32)).min(220);
-        let chip_h = 34;
+        let chip_w = (inner_w / (cols as i32)).min(240);
+        let chip_h = 36;
 
-        for (i, t) in self.targets.iter().enumerate() {
+        let targets = self.targets.clone();
+        for (i, t) in targets.iter().enumerate() {
             let row = (i / cols) as i32;
             let col = (i % cols) as i32;
-            let r = Rect::new(40 + col * (chip_w + gap), 274 + row * (chip_h + 10), chip_w, chip_h);
+            let r = Rect::new(40 + col * (chip_w + gap), 286 + row * (chip_h + 10), chip_w, chip_h);
             let selected = i == self.selected_target;
             let (bg, fg, border) = if selected {
                 (p.primary, p.on_primary, None)
@@ -517,114 +785,126 @@ impl GuiApp {
             } else {
                 (p.surface_high, p.on_surface, Some(p.outline))
             };
-            c.draw_button(r, &t.label, bg, fg, border, 17.0, 1, r.contains(mx, my));
-            self.hitboxes.push((r, format!("target:{}", i)));
+            let tid = format!("target:{}", i);
+            self.draw_expressive_btn(
+                c, &tid, r, &t.label,
+                bg, fg, border,
+                18.0, 8.0, 1, selected, dt,
+            );
         }
 
-        // ---- Primary Expressive Actions Row ----
-        let act_y = 238 + tgt_h + 16;
-        let build_r = Rect::new(20, act_y, 220, 50);
-        c.draw_button(
-            build_r,
-            "BUILD",
-            p.primary,
-            p.on_primary,
-            None,
-            18.0, // Expressive rounded-square FAB radius!
-            2,
-            build_r.contains(mx, my),
+        // ---- Primary Expressive Actions Row (pill -> squircle morph + overshoot bounce!) ----
+        let act_y = 250 + tgt_h + 16;
+        let build_r = Rect::new(20, act_y, 220, 52);
+        self.draw_expressive_btn(
+            c, "build", build_r, "Build",
+            p.primary, p.on_primary, None,
+            26.0, 12.0, 2, false, dt,
         );
-        self.hitboxes.push((build_r, "build".to_string()));
 
-        let check_r = Rect::new(256, act_y, 150, 50);
-        c.draw_button(
-            check_r,
-            "CHECK",
-            p.secondary_container,
-            p.on_secondary_container,
-            None,
-            25.0,
-            2,
-            check_r.contains(mx, my),
+        let check_r = Rect::new(256, act_y, 150, 52);
+        self.draw_expressive_btn(
+            c, "check", check_r, "Check",
+            p.secondary_container, p.on_secondary_container, None,
+            26.0, 12.0, 2, false, dt,
         );
-        self.hitboxes.push((check_r, "check".to_string()));
 
         if self.can_run {
-            let run_r = Rect::new(422, act_y, 150, 50);
-            c.draw_button(
-                run_r,
-                "RUN",
-                p.surface_high,
-                p.on_surface,
-                Some(p.primary),
-                25.0,
-                2,
-                run_r.contains(mx, my),
+            let run_r = Rect::new(422, act_y, 150, 52);
+            self.draw_expressive_btn(
+                c, "run", run_r, "Run",
+                p.surface_high, p.on_surface, Some(p.primary),
+                26.0, 12.0, 2, false, dt,
             );
-            self.hitboxes.push((run_r, "run".to_string()));
         }
 
-        // Status pill on the right
         let (sbg, sfg) = match self.status {
             BuildStatus::Ready => (p.surface_high, p.on_surface_variant),
             BuildStatus::Ok => (p.success_container, p.on_success_container),
             BuildStatus::Err => (p.error_container, p.on_error_container),
         };
-        let status_r = Rect::new(WIN_W as i32 - 280, act_y + 7, 260, 36);
+        let status_r = Rect::new(WIN_W as i32 - 280, act_y + 8, 260, 36);
         c.fill_round_rect(status_r, 18.0, sbg);
         c.draw_text_centered(status_r, &self.status_text, 1, sfg);
 
         // ---- Output / Log Console Card ----
-        let log_y = act_y + 66;
+        let log_y = act_y + 68;
         let log_h = (WIN_H as i32) - log_y - 20;
         let log_r = Rect::new(20, log_y, WIN_W as i32 - 40, log_h);
         c.fill_round_rect(log_r, 24.0, p.log_bg);
         c.stroke_round_rect(log_r, 24.0, 1.0, p.outline);
 
-        c.draw_text(40, log_y + 14, "COMPILER OUTPUT", 1, p.primary);
-        let mut ly = log_y + 34;
-        let max_lines = ((log_h - 46) / 14).max(1) as usize;
+        c.draw_text_baseline(42, log_y + 28, "COMPILER OUTPUT", 0, p.primary);
+        let mut ly = log_y + 38;
+        let max_lines = ((log_h - 48) / 18).max(1) as usize;
         for line in self.logs.iter().take(max_lines) {
-            c.draw_text_clipped(40, ly, WIN_W as i32 - 80, line, 1, p.log_fg);
-            ly += 14;
+            c.draw_text_clipped(42, ly, WIN_W as i32 - 84, line, 0, p.log_fg);
+            ly += 18;
         }
     }
 
-    pub fn handle_click(&mut self, x: i32, y: i32) -> Option<String> {
-        self.focus = FocusField::None;
-        for (r, id) in self.hitboxes.clone().iter().rev() {
+    pub fn handle_mouse_down(&mut self, x: i32, y: i32) {
+        self.mouse_x = x;
+        self.mouse_y = y;
+        self.pressed_id = None;
+        for (r, id) in self.hitboxes.iter().rev() {
             if r.contains(x, y) {
-                match id.as_str() {
-                    "theme" => {
-                        self.dark = !self.dark;
-                        return None;
-                    }
-                    "opt" => {
-                        self.opt_enabled = !self.opt_enabled;
-                        return Some("opt_changed".to_string());
-                    }
-                    "focus_in" => {
-                        self.focus = FocusField::Input;
-                        return None;
-                    }
-                    "focus_out" => {
-                        self.focus = FocusField::Output;
-                        return None;
-                    }
-                    s if s.starts_with("target:") => {
-                        if let Ok(idx) = s[7..].parse::<usize>() {
-                            if idx < self.targets.len() {
-                                self.selected_target = idx;
-                                return Some(format!("target_changed:{}", idx));
-                            }
-                        }
-                        return None;
-                    }
-                    other => return Some(other.to_string()),
-                }
+                self.pressed_id = Some(id.clone());
+                self.ripples.push(Ripple {
+                    id: id.clone(),
+                    cx: x as f32,
+                    cy: y as f32,
+                    t: 0.0,
+                    color: 0x00FFFFFF,
+                });
+                self.needs_anim = true;
+                break;
             }
         }
-        None
+    }
+
+    pub fn handle_mouse_up(&mut self, x: i32, y: i32) -> Option<String> {
+        self.mouse_x = x;
+        self.mouse_y = y;
+        let pressed = self.pressed_id.take()?;
+        self.needs_anim = true;
+        // Fire action only if released inside the same control
+        let still_inside = self
+            .hitboxes
+            .iter()
+            .any(|(r, id)| id == &pressed && r.contains(x, y));
+        if !still_inside {
+            return None;
+        }
+        self.focus = FocusField::None;
+        match pressed.as_str() {
+            "theme" => {
+                self.dark = !self.dark;
+                None
+            }
+            "opt" => {
+                self.opt_enabled = !self.opt_enabled;
+                Some("opt_changed".to_string())
+            }
+            "focus_in" => {
+                self.focus = FocusField::Input;
+                None
+            }
+            "focus_out" => {
+                self.focus = FocusField::Output;
+                None
+            }
+            s if s.starts_with("target:") => {
+                if let Ok(idx) = s[7..].parse::<usize>() {
+                    if idx < self.targets.len() {
+                        self.selected_target = idx;
+                        return Some(format!("target_changed:{}", idx));
+                    }
+                }
+                None
+            }
+            other => Some(other.to_string()),
+        }
     }
 
     pub fn handle_char(&mut self, ch: char) {
@@ -635,106 +915,8 @@ impl GuiApp {
         };
         if ch == '\x08' || ch == '\x7f' {
             target.pop();
-        } else if ch >= ' ' && ch <= '~' {
+        } else if !ch.is_control() {
             target.push(ch);
         }
-    }
-}
-
-/// Clean 5x7 ASCII bitmap font.
-fn glyph_5x7(ch: char) -> [u8; 7] {
-    match ch {
-        'A' | 'a' if ch.is_ascii_uppercase() => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
-        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
-        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
-        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
-        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
-        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
-        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
-        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
-        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
-        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
-        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
-        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
-        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
-        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
-        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
-        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
-        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
-        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
-        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
-        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
-        'a' => [0b00000, 0b00000, 0b01110, 0b00001, 0b01111, 0b10001, 0b01111],
-        'b' => [0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b11110],
-        'c' => [0b00000, 0b00000, 0b01110, 0b10000, 0b10000, 0b10001, 0b01110],
-        'd' => [0b00001, 0b00001, 0b01111, 0b10001, 0b10001, 0b10001, 0b01111],
-        'e' => [0b00000, 0b00000, 0b01110, 0b10001, 0b11111, 0b10000, 0b01110],
-        'f' => [0b00110, 0b01001, 0b01000, 0b11100, 0b01000, 0b01000, 0b01000],
-        'g' => [0b00000, 0b01111, 0b10001, 0b01111, 0b00001, 0b10001, 0b01110],
-        'h' => [0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b10001],
-        'i' => [0b00100, 0b00000, 0b01100, 0b00100, 0b00100, 0b00100, 0b01110],
-        'j' => [0b00010, 0b00000, 0b00110, 0b00010, 0b00010, 0b10010, 0b01100],
-        'k' => [0b10000, 0b10000, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010],
-        'l' => [0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        'm' => [0b00000, 0b00000, 0b11010, 0b10101, 0b10101, 0b10001, 0b10001],
-        'n' => [0b00000, 0b00000, 0b11110, 0b10001, 0b10001, 0b10001, 0b10001],
-        'o' => [0b00000, 0b00000, 0b01110, 0b10001, 0b10001, 0b10001, 0b01110],
-        'p' => [0b00000, 0b00000, 0b11110, 0b10001, 0b11110, 0b10000, 0b10000],
-        'q' => [0b00000, 0b00000, 0b01111, 0b10001, 0b01111, 0b00001, 0b00001],
-        'r' => [0b00000, 0b00000, 0b10110, 0b11001, 0b10000, 0b10000, 0b10000],
-        's' => [0b00000, 0b00000, 0b01111, 0b10000, 0b01110, 0b00001, 0b11110],
-        't' => [0b01000, 0b01000, 0b11100, 0b01000, 0b01000, 0b01001, 0b00110],
-        'u' => [0b00000, 0b00000, 0b10001, 0b10001, 0b10001, 0b10011, 0b01101],
-        'v' => [0b00000, 0b00000, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
-        'w' => [0b00000, 0b00000, 0b10001, 0b10001, 0b10101, 0b10101, 0b01010],
-        'x' => [0b00000, 0b00000, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001],
-        'y' => [0b00000, 0b00000, 0b10001, 0b10001, 0b01111, 0b00001, 0b01110],
-        'z' => [0b00000, 0b00000, 0b11111, 0b00010, 0b00100, 0b01000, 0b11111],
-        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
-        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
-        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
-        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
-        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
-        '6' => [0b01110, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
-        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
-        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
-        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
-        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
-        ',' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100, 0b01000],
-        ':' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000],
-        ';' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b00100, 0b01000],
-        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
-        '?' => [0b01110, 0b10001, 0b00001, 0b00110, 0b00100, 0b00000, 0b00100],
-        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
-        '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
-        '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
-        '=' => [0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000],
-        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
-        '\\' => [0b10000, 0b01000, 0b01000, 0b00100, 0b00010, 0b00010, 0b00001],
-        '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
-        ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
-        '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
-        ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
-        '{' => [0b00010, 0b00100, 0b00100, 0b01000, 0b00100, 0b00100, 0b00010],
-        '}' => [0b01000, 0b00100, 0b00100, 0b00010, 0b00100, 0b00100, 0b01000],
-        '|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-        '<' => [0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010],
-        '>' => [0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000],
-        '\'' => [0b00100, 0b00100, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000],
-        '"' => [0b01010, 0b01010, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000],
-        '&' => [0b01100, 0b10010, 0b10100, 0b01000, 0b10101, 0b10010, 0b01101],
-        '%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
-        '#' => [0b01010, 0b11111, 0b01010, 0b01010, 0b11111, 0b01010, 0b00000],
-        '*' => [0b00000, 0b10101, 0b01110, 0b11111, 0b01110, 0b10101, 0b00000],
-        '@' => [0b01110, 0b10001, 0b10111, 0b10101, 0b10110, 0b10000, 0b01110],
-        ' ' => [0; 7],
-        _ => [0b01110, 0b10001, 0b00010, 0b00100, 0b00000, 0b00100, 0b00000],
     }
 }

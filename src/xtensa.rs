@@ -185,20 +185,20 @@ impl XtensaAsm {
     }
     pub fn slli(&mut self, r: u8, s: u8, sa: u8) {
         let enc = 32 - (sa & 31);
-        let op1_bit = ((enc >> 4) & 1) as u32;
+        let sa_hi = ((enc >> 4) & 1) as u32;
         let t = (enc & 0xF) as u32;
         self.emit24(
-            0x010000 | (op1_bit << 16) | ((r as u32) << 12) | ((s as u32) << 8) | (t << 4),
+            0x010000 | (sa_hi << 20) | ((r as u32) << 12) | ((s as u32) << 8) | (t << 4),
         );
     }
     pub fn srli(&mut self, r: u8, t: u8, sa: u8) {
         self.emit24(0x410000 | ((r as u32) << 12) | (((sa & 0xF) as u32) << 8) | ((t as u32) << 4));
     }
     pub fn srai(&mut self, r: u8, t: u8, sa: u8) {
-        let op1_bit = ((sa >> 4) & 1) as u32;
+        let sa_hi = ((sa >> 4) & 1) as u32;
         let s = (sa & 0xF) as u32;
         self.emit24(
-            0x210000 | (op1_bit << 16) | ((r as u32) << 12) | (s << 8) | ((t as u32) << 4),
+            0x210000 | (sa_hi << 20) | ((r as u32) << 12) | (s << 8) | ((t as u32) << 4),
         );
     }
 

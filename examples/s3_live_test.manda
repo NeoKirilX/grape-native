@@ -1,0 +1,32 @@
+# Live bare-metal hardware test for real ESP32-S3 (Xtensa LX7, COM5 @ 115200)
+
+var g_val: i32 = 10
+
+fn fib(n: i32) -> i32:
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+fn sum_range(n: i32) -> i32:
+    var s: i32 = 0
+    for i in 1..=n:
+        s = s + i
+    return s
+
+fn main():
+    val f10: i32 = fib(10)
+    assert(f10 == 55)
+    val s100: i32 = sum_range(100)
+    assert(s100 == 5050)
+    g_val = g_val + 32
+    assert(g_val == 42)
+    assert(max(-5, min(100, 77)) == 77)
+    assert(abs(-123) == 123)
+
+    var tick: i32 = 0
+    while true:
+        println(f"=== GRAPELANG ON REAL ESP32-S3 (tick={tick}) ===")
+        println(f"fib(10)={f10} sum(1..=100)={s100} global={g_val}")
+        println("XTENSA LX7 CALL0 BARE-METAL: ALL TESTS PASSED")
+        delay_ms(600)
+        tick = tick + 1

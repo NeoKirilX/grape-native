@@ -1,0 +1,11 @@
+[package]
+name = "grape-linux"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Direct GrapeLang (GL-26, .manda) to native static Linux ELF64 (x86-64 & AArch64) compiler written in pure Rust with Material 3 Expressive GUI (zero dependencies)."
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

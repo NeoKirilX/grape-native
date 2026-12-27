@@ -3,3 +3,5 @@
 *.bin
 *.elf
 
+!src/nunito_font.bin
+
